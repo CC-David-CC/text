@@ -4,17 +4,32 @@ import './style.css';
 import {decodeText, encodeText} from './text-format.mjs';
 
 /** One live CodeMirror document; local recovery never claims an account save. */
-export function mount({instanceId, sessionId, resource = null, files, authority, authorize, signal, recovery = null, temporary = false}) {
+export function mount({instanceId, sessionId, resource = null, files, authority, authorize, signal, recovery = null, temporary = false, pickFolder, commands}) {
   if (!instanceId || !sessionId || !files || typeof authorize !== 'function') throw TypeError('Explicit Text instance, session, Storage and authorization required.');
   const documentId = crypto.randomUUID(), element = document.createElement('div'); element.className = 'webos-text';
   const toolbar = document.createElement('nav'), title = document.createElement('span'), status = document.createElement('div'), recoveryStatus = document.createElement('div'), surface = document.createElement('div');
   toolbar.setAttribute('aria-label', 'Text commands'); status.className = 'webos-text-status'; status.setAttribute('role', 'status'); recoveryStatus.className = 'webos-text-recovery'; surface.className = 'webos-text-editor';
   const events = new AbortController();
+  let editToken = crypto.randomUUID(), retryPath = null;
+  function copyName(value) {
+    const dot = value.lastIndexOf('.');
+    const end = dot > value.lastIndexOf('/') + 1 ? dot : value.length;
+    const base = value.slice(0, end);
+    const match = / - copy(?: ([0-9]{1,5}))?$/.exec(base);
+    const next = match ? base.slice(0, match.index) + ' - copy ' + (Number(match[1] || 1) + 1) : base + ' - copy';
+    return next + value.slice(end);
+  }
   let disposed = false, loaded = false, busy = false, loading = false, loadError = '', paused = false, path = resource?.path ?? null, revision = null, dialog = null,
     format = {bom:false, lineEnding:'\n', mixed:false}, lifecycle, timer, checkpointSequence = 0, recoveryState = recovery ? 'ready' : 'unavailable', closeIntent = null, needsCopy = false, recoveryDeferred = false;
   const editor = createEditor({parent: surface, path: path || 'Untitled.txt', followColorScheme: true, onChange: () => {
-    if (disposed) return; closeIntent = null; lifecycle?.changed();
-    if (loaded) { render(); clearTimeout(timer); timer = setTimeout(() => { void checkpoint().catch(() => {}); }, 250); }
+    if (disposed) return; editToken = crypto.randomUUID(); closeIntent = null; lifecycle?.changed();
+    if (loaded) {
+      if (!busy) status.textContent = needsCopy ? 'Use Save As to keep your edits in a separate file.' :
+        editor.isClean() ? 'No unsaved changes.' : 'Unsaved changes.';
+      render();
+      clearTimeout(timer);
+      timer = setTimeout(() => { void checkpoint().catch(() => {}); }, 250);
+    }
   }}); editor.setReadOnly(true);
   function check() { if (disposed || signal?.aborted) throw new DOMException('Text view closed.', 'AbortError'); files.check(); }
   const inspect = () => Object.freeze({instanceId, sessionId, documentId, path, revision, dirty: loaded && !editor.isClean(), loaded, busy, loading, loadError, disposed, recovery: recoveryState, needsCopy});
@@ -39,19 +54,60 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
       throw error;
     });
   }
-  function ask({kind, initial = ''}) {
+  function ask({kind, initial = '', requested = false}) {
     check(); if (dialog) throw Error('Finish the current Text dialog first.');
     const node = document.createElement('dialog'), form = document.createElement('form'), heading = document.createElement('h2'); node.className = 'webos-text-dialog'; node.dataset.kind = kind;
     heading.textContent = kind === 'path' ? 'Save As' : kind === 'recovery' ? 'Recover unsaved Text?' : 'Unsaved changes';
     heading.id = 'text-dialog-' + crypto.randomUUID(); node.setAttribute('aria-labelledby', heading.id); form.append(heading);
     let input;
-    if (kind === 'path') { const label = document.createElement('label'); label.textContent = temporary ? 'Temporary file path' : 'Account file path'; input = document.createElement('input'); input.value = initial; input.required = true; label.append(input); form.append(label); }
+    const pending = new AbortController();
+    if (kind === 'path') {
+      const label = document.createElement('label');
+      label.textContent = temporary ? 'Temporary file path' : 'Account file path';
+      input = document.createElement('input');
+      input.value = initial; input.required = true; input.autocomplete = 'off';
+      label.append(input);
+      if (requested || needsCopy) {
+        const hint = document.createElement('p');
+        hint.textContent = requested ? 'An app command requested a copy. Check the name and folder before saving.' :
+          'The original changed or is unavailable. Choose a different file to keep both versions.';
+        form.append(hint);
+      }
+      form.append(label);
+      if (pickFolder) {
+        const browse = document.createElement('button'), location = document.createElement('p');
+        browse.type = 'button'; browse.textContent = 'Choose folder…';
+        location.setAttribute('role', 'status');
+        function showFolder() {
+          location.textContent = ['My files', ...input.value.split('/').slice(0,-1)].join(' → ');
+        }
+        input.addEventListener('input', showFolder);
+        showFolder();
+        browse.addEventListener('click', async () => {
+          const before = input.value;
+          browse.disabled = true;
+          try {
+            const folder = await pickFolder(pending.signal);
+            if (pending.signal.aborted || folder === null) return;
+            check();
+            if (before !== input.value) throw Error('The name changed. Choose a folder again.');
+            const name = before.split('/').at(-1);
+            input.value = folder === '/' ? name : folder.slice(1) + '/' + name;
+            showFolder(); input.focus();
+            input.setSelectionRange(input.value.length - name.length, input.value.length);
+          } catch (error) {
+            if (!pending.signal.aborted) location.textContent = error.message;
+          } finally { browse.disabled = false; }
+        });
+        form.append(browse, location);
+      }
+    }
     else { const message = document.createElement('p'); message.textContent = kind === 'recovery' ? 'A local recovery draft for ' + (initial || 'an untitled document') + ' is available in this browser. It is not a confirmed account save.' : 'Save changes before closing this document?'; form.append(message); }
     node.append(form); element.append(node);
     return new Promise(resolve => {
-      const finish = value => { if (dialog !== cancel) return; dialog = null; signal?.removeEventListener('abort', cancel); node.close(); node.remove(); resolve(value); };
+      const finish = value => { if (dialog !== cancel) return; dialog = null; pending.abort(); signal?.removeEventListener('abort', cancel); node.close(); node.remove(); resolve(value); };
       const cancel = () => finish(null); dialog = cancel;
-      const choices = kind === 'path' ? [['save', 'Save'], ['cancel', 'Cancel']] : kind === 'recovery' ? [['recover', 'Recover draft'], ['discard', 'Discard draft'], ['cancel', 'Later']] : [['save', 'Save'], ['discard', 'Discard'], ['cancel', 'Cancel']];
+      const choices = kind === 'path' ? [['save', 'Save'], ['cancel', 'Cancel']] : kind === 'recovery' ? [['recover', 'Recover draft'], ['discard', 'Discard draft'], ['cancel', 'Later']] : [['save', needsCopy ? 'Save As' : 'Save'], ['discard', 'Discard'], ['cancel', 'Cancel']];
       for (const [value, text] of choices) {
         const button = document.createElement('button'); button.type = 'button'; button.textContent = text;
         button.addEventListener('click', () => { if (value === 'save' && input && !input.reportValidity()) return; finish(value === 'cancel' ? null : input ? input.value : value); }); form.append(button);
@@ -70,13 +126,13 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
       if (busy) throw Error('A save is already running.');
       if (destination !== null && (typeof destination !== 'string' || !destination || destination.startsWith('/') || destination.split('/').some(part => !part || part === '.' || part === '..' || part.startsWith('.') || /[\0\\]/.test(part)))) throw TypeError('Relative file path required.');
       const target = destination || path; if (!target) throw Error('Choose Save As for a new document.');
-      if (needsCopy && target === path) throw Error('The server file changed or could not be verified. Use Save As to keep this recovered draft.');
+      if (needsCopy && target === path) throw Error('The saved file changed or could not be verified. Use Save As to keep your edits.');
       const previous = destination && destination !== path ? null : revision;
       const snapshot = editor.snapshot(), text = snapshot.toString(); busy = true; closeIntent = null; lifecycle.changed(); render(); status.textContent = temporary ? 'Saving to temporary Files…' : 'Saving to your account…';
       try {
         const result = await files.write(target, encodeText(text, format), previous, {signal}); check();
         if (!/^[0-9a-f]{64}$/.test(result.sha256 || '')) throw Error('Invalid save confirmation.');
-        path = target; revision = result.sha256; needsCopy = false; editor.setPath(path); editor.markSaved(snapshot);
+        path = target; revision = result.sha256; needsCopy = false; retryPath = null; editToken = crypto.randomUUID(); editor.setPath(path); editor.markSaved(snapshot);
         lifecycle.changed();
         status.textContent = editor.isClean()
           ? (temporary ? 'Saved to temporary Files. Download a copy before reloading.' : 'Saved to your account.')
@@ -97,6 +153,7 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
     const capturedPath = path, capturedRevision = revision, capturedDocument = editor.snapshot();
     if (await authorize(candidate, {instanceId, sessionId, documentId, operation, path: capturedPath, destination: args.destination ?? null}) !== true) throw Error('Text operation denied.');
     check();
+    if (dialog && operation !== 'inspect') throw Error('Finish the current Text dialog first.');
     if (paused && operation !== 'inspect') throw Error('Text is paused while the desktop closes this view.');
     if (path !== capturedPath || revision !== capturedRevision || editor.snapshot() !== capturedDocument) throw Error('Text document changed while authorization was pending.');
     return operations[operation](args);
@@ -110,6 +167,9 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
     } else if (error.status === 401) {
       status.textContent = 'Not saved. Your session ended. Copy any unsaved edits, then reload WebOS and sign in again.';
     } else if (error.status === 409) {
+      if (target === path) needsCopy = true;
+      retryPath = copyName(target);
+      render();
       status.textContent = target === path
         ? 'Not saved. The saved file changed. Use Save As to keep your edits in a separate file.'
         : 'Not saved. That path already exists. Choose a different name or folder in Save As.';
@@ -117,10 +177,13 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
       status.textContent = 'Not saved: ' + error.message;
     }
   }
-  async function saveDocument(asCopy = false) {
+  async function saveDocument(asCopy = false, requested = false) {
+    if (dialog || !loaded || loading || paused || busy) return false;
+    const token = editToken;
     let destination;
     try {
-      destination = asCopy || !path ? await ask({kind:'path',initial:path || 'Untitled.txt'}) : undefined;
+      const initial = retryPath || (path && (needsCopy || requested) ? copyName(path) : path || 'Untitled.txt');
+      destination = asCopy || !path || needsCopy ? await ask({kind:'path', initial, requested}) : undefined;
       if (destination === null) return false;
       if (destination && destination !== path) {
         const name = destination.split('/').at(-1);
@@ -128,17 +191,46 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
         const suffix = currentName.lastIndexOf('.');
         if (name && !name.includes('.')) destination += suffix > 0 ? currentName.slice(suffix) : '.txt';
       }
-      await run('save', destination === undefined ? {} : {destination});
-      return editor.isClean();
+      if (token !== editToken) throw Error('Document changed while choosing a file. Review it and try again.');
+      if (requested && destination === path) throw Error('Choose a different name or folder to save a copy.');
+      const result = await run('save', destination === undefined ? {} : {destination});
+      return requested ? result : editor.isClean();
     } catch (error) {
       notifySave(error, destination);
+      if (requested) throw error;
       return false;
     }
   }
   function button(text, callback) { const node = document.createElement('button'); node.type = 'button'; node.textContent = text; node.addEventListener('click', () => Promise.resolve().then(callback).catch(notify), {signal: events.signal}); toolbar.append(node); return node; }
   const save = button('Save', () => saveDocument()), saveAs = button('Save As', () => saveDocument(true)); button('Undo', () => run('undo')); button('Redo', () => run('redo'));
   const recover = button('Recover draft', () => run('retry')), retry = button('Retry', () => run('retry')); recover.hidden = retry.hidden = true; toolbar.append(title); element.append(toolbar, surface, status, recoveryStatus);
-  element.addEventListener('keydown', event => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); saveDocument(event.shiftKey).catch(notify); } }, {signal: events.signal});
+  element.addEventListener('keydown', event => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); if (!dialog) saveDocument(event.shiftKey).catch(notify); } }, {signal: events.signal});
+  const removeCommands = [];
+  if (commands && !temporary && !signal?.aborted) {
+    const available = () => {
+      check();
+      if (!loaded || loading || paused || busy || dialog) throw Error('Wait for Text to finish the current operation.');
+    };
+    removeCommands.push(commands.register({
+      id:'inspect-document', description:'Inspect the active Text file name, draft state and edit token. Does not return document contents.',
+      parameters:{}
+    }, args => {
+      available();
+      if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length) throw TypeError('No arguments expected.');
+      return {path, dirty:!editor.isClean(), needsCopy, editToken};
+    }));
+    removeCommands.push(commands.register({
+      id:'review-save-copy', description:'Ask the user to name and confirm a separate Text file. Saving switches the editor to that file.',
+      parameters:{editToken:'Use the token from inspect-document for this window.'}
+    }, async args => {
+      available();
+      if (!args || typeof args.editToken !== 'string' || Object.keys(args).length !== 1) throw TypeError('Supply only the current Text edit token.');
+      if (args.editToken !== editToken) throw Error('The document changed. Inspect it again.');
+      editToken = crypto.randomUUID();
+      const result = await saveDocument(true, true);
+      return result ? {committed:true,path:result.path,dirty:result.dirty} : {committed:false};
+    }));
+  }
   async function initialize() {
     check(); if (loaded) throw Error('The document is already open.'); if (loading) throw Error('The document is still loading.');
     loading = true; loadError = ''; render();
@@ -178,7 +270,7 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
   const persist = () => { if (!disposed && loaded) void checkpoint().catch(() => {}); };
   const visibility = () => { if (document.hidden) persist(); };
   document.addEventListener('visibilitychange', visibility); globalThis.addEventListener?.('pagehide', persist);
-  function dispose() { if (disposed) return; disposed = true; clearTimeout(timer); dialog?.(); events.abort(); recovery?.close(); lifecycle.close(); document.removeEventListener('visibilitychange', visibility); globalThis.removeEventListener?.('pagehide', persist); signal?.removeEventListener('abort', dispose); editor.destroy(); element.remove(); }
+  function dispose() { if (disposed) return; disposed = true; clearTimeout(timer); for (const off of removeCommands) off(); dialog?.(); events.abort(); recovery?.close(); lifecycle.close(); document.removeEventListener('visibilitychange', visibility); globalThis.removeEventListener?.('pagehide', persist); signal?.removeEventListener('abort', dispose); editor.destroy(); element.remove(); }
   signal?.addEventListener('abort', dispose, {once:true}); if (signal?.aborted) dispose(); render();
   const publicLifecycle = Object.freeze({...lifecycle, async commitClose() {
     if (disposed) return true;

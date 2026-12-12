@@ -303,3 +303,7 @@ and untitled documents remain independent. Closing removes the window naturally;
 reopening creates a new editor. The parent activation browser suite exercises
 actual selection, undo/redo, minimized/rolled windows, workspaces, Save As,
 concurrent Files opens, foreign-account refusal and server changes.
+
+## WebOS compatibility
+
+See [saving, recovery and commands on Intel graphics and software rendering](docs/webos-qa/RECOVERY.md).

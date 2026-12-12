@@ -7,25 +7,33 @@ import {randomUUID} from 'node:crypto';
 
 class Element extends EventTarget {
   children = [];
+  dataset = {};
   append(...values) { this.children.push(...values); }
   setAttribute() {}
   remove() {}
+  focus() {}
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+  reportValidity() { return Boolean(this.value); }
+  click() { this.dispatchEvent(new Event('click')); }
+  setSelectionRange() {}
 }
 
-async function fixture(policy, {resource = {path: 'first.txt', sha256: 'a'.repeat(64)}, read, write, waitReady = true} = {}) {
+async function fixture(policy, {resource = {path: 'first.txt', sha256: 'a'.repeat(64)}, read, write, waitReady = true, commands, temporary = false} = {}) {
   const authority = {}, writes = [];
+  let changed;
   let text = '', snapshot = {toString: () => ''}, saved = snapshot;
   const setText = value => { text = value; snapshot = {toString: () => value}; };
   const editor = {setReadOnly() {}, setPath() {}, destroy() {}, undo() {}, redo() {},
     replaceDocument(value) {setText(value); saved = snapshot;}, getText: () => text, snapshot: () => snapshot,
     isClean: () => snapshot === saved, markSaved: value => { saved = value; },
-    replace(from, to, value) { setText(text.slice(0, from) + value + text.slice(to)); }};
+    replace(from, to, value) { setText(text.slice(0, from) + value + text.slice(to)); changed?.(); }};
   const document = Object.assign(new EventTarget(), {createElement: () => new Element()});
   const context = vm.createContext({document, crypto: {randomUUID}, setTimeout, clearTimeout,
     AbortController, DOMException, structuredClone, Blob, Uint8Array, TextDecoder, TextEncoder});
   const module = new vm.SourceTextModule(await readFile(new URL('../webos/index.mjs', import.meta.url), 'utf8'), {context});
   await module.link(async name => {
-    if (name === '@webos/codemirror') return new vm.SyntheticModule(['createEditor'], function () { this.setExport('createEditor', () => editor); }, {context});
+    if (name === '@webos/codemirror') return new vm.SyntheticModule(['createEditor'], function () { this.setExport('createEditor', options => { changed = options.onChange; return editor; }); }, {context});
     if (name === './style.css') return new vm.SyntheticModule([], () => {}, {context});
     assert(['./text-format.mjs', '../lifecycle.mjs'].includes(name));
     const url = name === './text-format.mjs' ? '../webos/text-format.mjs' : '../lifecycle.mjs';
@@ -33,7 +41,7 @@ async function fixture(policy, {resource = {path: 'first.txt', sha256: 'a'.repea
   });
   await module.evaluate();
   const view = module.namespace.mount({instanceId: 'text-1', sessionId: 'session-1', authority,
-    resource,
+    resource, commands, temporary,
     authorize: policy,
     files: {check() {}, async read(...args) {return read ? read(...args) : {data: new TextEncoder().encode('original'), sha256: 'a'.repeat(64)};},
       async write(...args) {writes.push(args); return write ? write(...args) : {sha256: 'b'.repeat(64)};}}});
@@ -113,4 +121,98 @@ test('missing file retains its identity and retries in the same document when it
     read:()=>{if(!available)throw Error('File not found');return {data:new TextEncoder().encode('restored'),sha256:'c'.repeat(64)};}});t.after(()=>f.view.dispose());
   await assert.rejects(f.view.ready,/not found/);const before=f.view.inspect();assert.equal(before.path,'missing.txt');assert.equal(before.loaded,false);assert.match(before.loadError,/not found/);
   available=true;await f.run('retry');const after=f.view.inspect();assert.equal(after.documentId,before.documentId);assert.equal(after.loaded,true);assert.equal(after.loadError,'');assert.equal(after.revision,'c'.repeat(64));
+});
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+function commandScope() {
+  const operations = new Map();
+  return {operations, register({id}, callback) {
+    operations.set(id, callback);
+    return () => operations.delete(id);
+  }};
+}
+
+test('Save shortcuts in the Save As dialog never write the original before Cancel', async t => {
+  const f = await fixture(() => true);
+  t.after(() => f.view.dispose());
+  f.editor.replace(0, 8, 'private draft');
+  const root = f.view.element;
+  assert.equal(root.children[2].textContent, 'Unsaved changes.');
+  root.children[0].children[1].click();
+  await tick();
+  const dialog = root.children.at(-1);
+  assert.equal(dialog.open, true);
+  for (const key of [{ctrlKey:true}, {metaKey:true}, {ctrlKey:true, shiftKey:true}]) {
+    const event = Object.assign(new Event('keydown', {cancelable:true}), {key:'s', ...key});
+    root.dispatchEvent(event);
+    assert(event.defaultPrevented);
+    await tick();
+    assert.equal(f.writes.length, 0);
+  }
+  await assert.rejects(f.run('save'), /dialog/);
+  dialog.children[0].children.at(-1).click();
+  await tick();
+  assert.equal(dialog.open, false);
+  assert.equal(f.editor.getText(), 'private draft');
+  assert.equal(f.view.inspect().dirty, true);
+  assert.equal(f.writes.length, 0);
+});
+
+test('After a conflicting save, a separate copy is proposed and uses create-only semantics', async t => {
+  const f = await fixture(() => true, {write(path) {
+    if (path === 'first.txt') throw Object.assign(Error('Conflict'), {status:409});
+    return {sha256:'b'.repeat(64)};
+  }});
+  t.after(() => f.view.dispose());
+  f.editor.replace(0, 0, 'changed ');
+  await assert.rejects(f.run('save'), /Conflict/);
+  assert.equal(f.view.inspect().needsCopy, true);
+  await assert.rejects(f.run('save'), /Save As/);
+  assert.equal(f.writes.length, 1);
+  const root = f.view.element;
+  root.children[0].children[1].click();
+  await tick();
+  const form = root.children.at(-1).children[0];
+  assert.equal(form.children[2].children[0].value, 'first - copy.txt');
+  form.children.at(-2).click();
+  await tick();
+  assert.equal(f.writes.length, 2);
+  assert.equal(f.writes[1][0], 'first - copy.txt');
+  assert.equal(f.writes[1][2], null);
+  assert.equal(f.view.inspect().needsCopy, false);
+});
+
+test('Text command requests require a current edit token and human confirmation', async t => {
+  const commands = commandScope();
+  const f = await fixture(() => true, {commands});
+  t.after(() => f.view.dispose());
+  const inspect = commands.operations.get('inspect-document');
+  const review = commands.operations.get('review-save-copy');
+  const first = inspect({});
+  assert.deepEqual(Object.keys(first).sort(), ['dirty', 'editToken', 'needsCopy', 'path']);
+  assert.throws(() => inspect({text:true}), /No arguments/);
+  f.editor.replace(0, 0, 'update ');
+  await assert.rejects(review({editToken:first.editToken}), /changed/);
+  const {editToken} = inspect({});
+  await assert.rejects(review({editToken, destination:'other.txt'}), /Supply only/);
+  const cancelled = review({editToken});
+  f.view.element.children.at(-1).children[0].children.at(-1).click();
+  assert.equal((await cancelled).committed, false);
+  await assert.rejects(review({editToken}), /changed/);
+  const copy = review({editToken:inspect({}).editToken});
+  assert.equal(f.writes.length, 0);
+  f.view.element.children.at(-1).children[0].children.at(-2).click();
+  const result = await copy;
+  assert.equal(result.path,'first - copy.txt');
+  assert.equal(result.committed,true);
+  assert.equal(f.writes.length,1);
+  f.view.dispose();
+  assert.equal(commands.operations.size,0);
+});
+
+test('Temporary files never expose registered Text commands', async t => {
+  const commands = commandScope();
+  const f = await fixture(() => true, {commands, temporary:true});
+  t.after(() => f.view.dispose());
+  assert.equal(commands.operations.size, 0);
 });

@@ -106,3 +106,11 @@
 }
 
 .webos-text-recovery:empty { display: none; }
+
+.webos-text-dialog form { min-width: min(19rem, 70vw); }
+.webos-text-dialog :is(p, label), .webos-text-status { overflow-wrap: anywhere; }
+.webos-text-dialog p { margin: 0; color: var(--text-muted); font-size: .925rem; }
+.webos-text-dialog input { width: 100%; box-sizing: border-box; }
+@media (pointer: coarse) {
+  .webos-text-dialog :is(input, button) { min-height: 44px; font-size: 16px; }
+}
