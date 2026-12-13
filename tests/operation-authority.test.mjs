@@ -16,10 +16,10 @@ class Element extends EventTarget {
   close() { this.open = false; }
   reportValidity() { return Boolean(this.value); }
   click() { this.dispatchEvent(new Event('click')); }
-  setSelectionRange() {}
+  setSelectionRange(start, end) { this.selection = [start, end]; }
 }
 
-async function fixture(policy, {resource = {path: 'first.txt', sha256: 'a'.repeat(64)}, read, write, waitReady = true, commands, temporary = false} = {}) {
+async function fixture(policy, {resource = {path: 'first.txt', sha256: 'a'.repeat(64)}, read, write, waitReady = true, commands, recovery = null, temporary = false} = {}) {
   const authority = {}, writes = [];
   let changed;
   let text = '', snapshot = {toString: () => ''}, saved = snapshot;
@@ -41,7 +41,7 @@ async function fixture(policy, {resource = {path: 'first.txt', sha256: 'a'.repea
   });
   await module.evaluate();
   const view = module.namespace.mount({instanceId: 'text-1', sessionId: 'session-1', authority,
-    resource, commands, temporary,
+    resource, commands, recovery, temporary,
     authorize: policy,
     files: {check() {}, async read(...args) {return read ? read(...args) : {data: new TextEncoder().encode('original'), sha256: 'a'.repeat(64)};},
       async write(...args) {writes.push(args); return write ? write(...args) : {sha256: 'b'.repeat(64)};}}});
@@ -215,4 +215,140 @@ test('Temporary files never expose registered Text commands', async t => {
   const f = await fixture(() => true, {commands, temporary:true});
   t.after(() => f.view.dispose());
   assert.equal(commands.operations.size, 0);
+});
+
+test('ordinary Save As suggests a separate file in the same folder and only creates that copy', async t => {
+  const path = 'Drafts/Project.py';
+  const f = await fixture(() => true, {resource:{path, sha256:'a'.repeat(64)}});
+  t.after(() => f.view.dispose());
+  f.editor.replace(0, 0, 'changed ');
+  const root = f.view.element;
+  root.children[0].children[1].click();
+  await tick();
+  const form = root.children.at(-1).children[0];
+  const field = form.children[1].children[0];
+  assert.equal(field.value, 'Drafts/Project - copy.py');
+  form.children.at(-2).click();
+  await tick();
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.writes[0][0], 'Drafts/Project - copy.py');
+  assert.equal(f.writes[0][2], null);
+  assert.equal(f.view.fileBinding.snapshot().path, 'Drafts/Project - copy.py');
+  assert.equal(f.view.inspect().dirty, false);
+  assert.equal(root.children[0].children.at(-1).textContent, 'Drafts/Project - copy.py');
+});
+
+test('Save As cannot target the original even after automatic extension completion', async t => {
+  for (const name of ['first.txt', 'first']) {
+    const f = await fixture(() => true);
+    t.after(() => f.view.dispose());
+    f.editor.replace(0, 0, 'edited ');
+    const root = f.view.element;
+    root.children[0].children[1].click();
+    await tick();
+    const form = root.children.at(-1).children[0];
+    form.children[1].children[0].value = name;
+    form.children.at(-2).click();
+    await tick();
+    assert.equal(f.writes.length, 0);
+    assert.equal(f.view.inspect().dirty, true);
+    assert.match(root.children[2].textContent, /different name or folder/);
+    assert.equal(f.view.inspect().path, 'first.txt');
+    await f.run('save');
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.writes[0][2], 'a'.repeat(64));
+  }
+});
+
+test('Ctrl+Shift+S keeps guest scope and selects the suggested base name', async t => {
+  const f = await fixture(() => true, {temporary:true, resource:{path:'Notes/Task - copy.txt', sha256:'a'.repeat(64)}});
+  t.after(() => f.view.dispose());
+  const root = f.view.element;
+  root.dispatchEvent(Object.assign(new Event('keydown', {cancelable:true}), {key:'s', ctrlKey:true, shiftKey:true}));
+  await tick();
+  const form = root.children.at(-1).children[0];
+  const field = form.children[1].children[0];
+  assert.equal(field.value, 'Notes/Task - copy 2.txt');
+  assert.equal(field.value.slice(...field.selection), 'Task - copy 2');
+  form.children.at(-2).click();
+  await tick();
+  assert.equal(f.writes[0][0], 'Notes/Task - copy 2.txt');
+  assert.equal(f.writes[0][2], null);
+  assert.match(root.children[2].textContent, /temporary Files/);
+});
+
+test('while browser recovery finishes, a later edit replaces stale account confirmation immediately', async t => {
+  let begin, finish;
+  const started = new Promise(resolve => { begin = resolve; });
+  const recovery = {
+    async load() {}, close() {}, async write() {},
+    clear() { begin(); return new Promise(resolve => { finish = resolve; }); }
+  };
+  const f = await fixture(() => true, {recovery});
+  t.after(() => f.view.dispose());
+  const root = f.view.element;
+  f.editor.replace(0, 0, 'first ');
+  const saving = f.run('save');
+  await started;
+  assert.equal(root.children[2].textContent, 'Saved to your account.');
+  f.editor.replace(0, 0, 'newest ');
+  assert.match(root.children[2].textContent, /Newer edits remain unsaved/);
+  finish();
+  const result = await saving;
+  assert.equal(result.dirty, true);
+  assert.equal(f.editor.getText(), 'newest first original');
+  assert.equal(new TextDecoder().decode(f.writes[0][1]), 'first original');
+  assert.equal(f.writes.length, 1);
+  assert.match(root.children[2].textContent, /Newer edits remain unsaved/);
+});
+
+test('a long path cannot hide the unsaved marker and the complete path is available on hover', async t => {
+  const path = 'Documents/Orchard/Project notes/Agenda for Tuesday.txt';
+  const f = await fixture(() => true, {resource:{path, sha256:'a'.repeat(64)}});
+  t.after(() => f.view.dispose());
+  const title = f.view.element.children[0].children.at(-1);
+  f.editor.replace(0, 0, 'edited ');
+  assert.equal(title.textContent, '* ' + path);
+  assert.equal(title.title, path);
+  await f.run('save');
+  assert.equal(title.textContent, path);
+});
+
+test('a collision advances the copy suggestion without authorizing a replacement', async t => {
+  const f = await fixture(() => true, {write(name) {
+    if (name === 'first - copy.txt') throw Object.assign(Error('Already exists'), {status:409});
+    return {sha256:'d'.repeat(64)};
+  }});
+  t.after(() => f.view.dispose());
+  f.editor.replace(0, 0, 'changed ');
+  const root = f.view.element;
+  for (const expected of ['first - copy.txt', 'first - copy 2.txt']) {
+    root.children[0].children[1].click();
+    await tick();
+    const form = root.children.at(-1).children[0];
+    assert.equal(form.children[1].children[0].value, expected);
+    form.children.at(-2).click();
+    await tick();
+    if (f.writes.length === 1) {
+      assert.equal(f.view.inspect().path, 'first.txt');
+      assert.equal(f.view.inspect().dirty, true);
+      assert.match(root.children[2].textContent, /already exists/);
+    }
+  }
+  assert.equal(f.view.inspect().path, 'first - copy 2.txt');
+  assert.equal(f.writes.length, 2);
+  assert(f.writes.every(([name,, expected]) => name !== 'first.txt' && expected === null));
+});
+
+test('review-save-copy refuses the current file after the user edits the suggested path', async t => {
+  const commands = commandScope();
+  const f = await fixture(() => true, {commands});
+  t.after(() => f.view.dispose());
+  const {editToken} = commands.operations.get('inspect-document')({});
+  const pending = commands.operations.get('review-save-copy')({editToken});
+  const form = f.view.element.children.at(-1).children[0];
+  form.children[2].children[0].value = 'first';
+  form.children.at(-2).click();
+  await assert.rejects(pending, /different name or folder/);
+  assert.equal(f.writes.length, 0);
 });
