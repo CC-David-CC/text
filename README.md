@@ -307,3 +307,5 @@ concurrent Files opens, foreign-account refusal and server changes.
 ## WebOS compatibility
 
 See [saving, recovery and commands on Intel graphics and software rendering](docs/webos-qa/RECOVERY.md).
+
+[Saving files with mixed line endings](WEBOS-LINE-ENDINGS.md)

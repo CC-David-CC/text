@@ -352,3 +352,91 @@ test('review-save-copy refuses the current file after the user edits the suggest
   await assert.rejects(pending, /different name or folder/);
   assert.equal(f.writes.length, 0);
 });
+
+async function mixedDocument(t, options = {}) {
+  const commands = commandScope();
+  const f = await fixture(options.policy || (() => true), {
+    commands, write: options.write, temporary: options.temporary,
+    read: () => ({data: new TextEncoder().encode('\ufeffone\r\ntwo\n'), sha256:'a'.repeat(64)})
+  });
+  t.after(() => f.view.dispose());
+  f.editor.replace(0,0,'edited ');
+  const root = f.view.element;
+  function choose(kind, label) {
+    const modal = root.children.at(-1);
+    assert.equal(modal.dataset.kind, kind);
+    assert.equal(modal.open,true);
+    const button = modal.children[0].children.find(child => child.textContent === label);
+    assert(button, label);
+    button.click();
+  }
+  return {...f, choose, save: () => root.children[0].children[0].click(),
+    copy: () => commands.operations.get('review-save-copy')({editToken:commands.operations.get('inspect-document')({}).editToken})};
+}
+
+test('mixed endings require a human choice even with raw save arguments', async t => {
+  const f = await mixedDocument(t);
+  await assert.rejects(f.run('save', {lineEnding:'\n', chosenEnding:'\n'}), /Mixed line endings/);
+  f.save(); await tick(); f.choose('endings','Cancel'); await tick();
+  assert.equal(f.writes.length,0);
+  assert.equal(f.view.inspect().dirty,true);
+  const request = f.copy(); f.choose('path','Save'); await tick();
+  f.choose('endings','Cancel');
+  assert.equal((await request).committed,false);
+  assert.equal(f.writes.length,0);
+  assert.equal(f.view.inspect().path,'first.txt');
+  assert.equal(f.view.inspect().dirty,true);
+});
+
+for (const [label, ending] of [['Save with LF (Unix and macOS)','\n'],['Save with CRLF (Windows)','\r\n'],['Save with CR (legacy)','\r']]) {
+  test('mixed document preserves BOM and remembers confirmed ' + label, async t => {
+    const f = await mixedDocument(t);
+    f.save(); await tick(); f.choose('endings',label); await tick();
+    assert.equal(f.writes.length,1);
+    assert.equal(f.writes[0][2],'a'.repeat(64));
+    assert.deepEqual(f.writes[0][1],new TextEncoder().encode('\ufeffedited one'+ending+'two'+ending));
+    assert.equal(f.view.inspect().dirty,false);
+    f.editor.replace(0,0,'again ');
+    f.save(); await tick();
+    assert.equal(f.writes.length,2);
+    assert.equal(f.writes[1][2],'b'.repeat(64));
+    assert.deepEqual(f.writes[1][1],new TextEncoder().encode('\ufeffagain edited one'+ending+'two'+ending));
+  });
+}
+
+test('failed mixed save preserves format and asks again for an agent-reviewed copy', async t => {
+  let attempt=0;
+  const f = await mixedDocument(t,{write:()=>{if (++attempt===1) throw Error('Disconnected');return {sha256:'c'.repeat(64)};}});
+  f.save(); await tick(); f.choose('endings','Save with LF (Unix and macOS)'); await tick();
+  assert.equal(f.view.inspect().dirty,true);
+  const request=f.copy(); f.choose('path','Save'); await tick();
+  f.choose('endings','Save with CRLF (Windows)');
+  const result=await request;
+  assert.equal(result.committed,true);
+  assert.equal(result.path,'first - copy.txt');
+  assert.equal(f.writes.length,2);
+  assert.equal(f.writes[1][2],null);
+  assert.deepEqual(f.writes[1][1],new TextEncoder().encode('\ufeffedited one\r\ntwo\r\n'));
+});
+
+test('mixed save rejects a changed draft or a revoked permission during confirmation', async t => {
+  let allowed=true;
+  const f = await mixedDocument(t,{policy:(_,request)=>request.operation!=='save'||allowed});
+  const request=f.copy(); f.choose('path','Save'); await tick();
+  f.editor.replace(0,0,'different ');
+  f.choose('endings','Save with CR (legacy)');
+  await assert.rejects(request,/Document changed/);
+  f.save(); await tick(); allowed=false; f.choose('endings','Save with LF (Unix and macOS)'); await tick();
+  assert.equal(f.view.inspect().dirty,true);
+  assert.equal(f.writes.length,0);
+});
+
+test('a cancelled mixed-ending close stays open without writing', async t => {
+  const f=await mixedDocument(t,{temporary:true});
+  const closing=f.view.requestClose(); await tick();
+  f.choose('close','Save'); await tick();
+  f.choose('endings','Cancel');
+  assert.equal(await closing,false);
+  assert.equal(f.view.inspect().dirty,true);
+  assert.equal(f.writes.length,0);
+});

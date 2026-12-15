@@ -65,7 +65,7 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
   function ask({kind, initial = '', requested = false}) {
     check(); if (dialog) throw Error('Finish the current Text dialog first.');
     const node = document.createElement('dialog'), form = document.createElement('form'), heading = document.createElement('h2'); node.className = 'webos-text-dialog'; node.dataset.kind = kind;
-    heading.textContent = kind === 'path' ? 'Save As' : kind === 'recovery' ? 'Recover unsaved Text?' : 'Unsaved changes';
+    heading.textContent = kind === 'endings' ? 'Choose line endings' : kind === 'path' ? 'Save As' : kind === 'recovery' ? 'Recover unsaved Text?' : 'Unsaved changes';
     heading.id = 'text-dialog-' + crypto.randomUUID(); node.setAttribute('aria-labelledby', heading.id); form.append(heading);
     let input;
     const pending = new AbortController();
@@ -109,12 +109,24 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
         form.append(browse, location);
       }
     }
+    else if (kind === 'endings') {
+      const hint = document.createElement('p');
+      hint.id = heading.id + '-hint';
+      hint.textContent = 'This document uses different types of line breaks. Choose one style for every line break in ' + initial +
+        '. ' + (initial === path ? 'This will update the original file.' : 'The original file will stay unchanged.');
+      node.setAttribute('aria-describedby', hint.id);
+      form.append(hint);
+    }
     else { const message = document.createElement('p'); message.textContent = kind === 'recovery' ? 'A local recovery draft for ' + (initial || 'an untitled document') + ' is available in this browser. It is not a confirmed account save.' : 'Save changes before closing this document?'; form.append(message); }
     node.append(form); element.append(node);
     return new Promise(resolve => {
       const finish = value => { if (dialog !== cancel) return; dialog = null; pending.abort(); signal?.removeEventListener('abort', cancel); node.close(); node.remove(); resolve(value); };
       const cancel = () => finish(null); dialog = cancel;
-      const choices = kind === 'path' ? [['save', 'Save'], ['cancel', 'Cancel']] : kind === 'recovery' ? [['recover', 'Recover draft'], ['discard', 'Discard draft'], ['cancel', 'Later']] : [['save', needsCopy ? 'Save As' : 'Save'], ['discard', 'Discard'], ['cancel', 'Cancel']];
+      // Focus Cancel first so a repeated Enter cannot silently change the file.
+      const choices = kind === 'endings' ? [
+        ['cancel', 'Cancel'], ['lf', 'Save with LF (Unix and macOS)'],
+        ['crlf', 'Save with CRLF (Windows)'], ['cr', 'Save with CR (legacy)']
+      ] : kind === 'path' ? [['save', 'Save'], ['cancel', 'Cancel']] : kind === 'recovery' ? [['recover', 'Recover draft'], ['discard', 'Discard draft'], ['cancel', 'Later']] : [['save', needsCopy ? 'Save As' : 'Save'], ['discard', 'Discard'], ['cancel', 'Cancel']];
       for (const [value, text] of choices) {
         const button = document.createElement('button'); button.type = 'button'; button.textContent = text;
         button.addEventListener('click', () => { if (value === 'save' && input && !input.reportValidity()) return; finish(value === 'cancel' ? null : input ? input.value : value); }); form.append(button);
@@ -135,16 +147,21 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
     replace({from, to, text}) { if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to < from || to > editor.getText().length || typeof text !== 'string') throw TypeError('Valid text range required.'); editor.replace(from, to, text); return {status:'edited'}; },
     undo() {editor.undo(); return {status:'undone'};},
     redo() {editor.redo(); return {status:'redone'};},
-    async save({destination = null} = {}) {
+    async save({destination = null} = {}, chosenEnding) {
       if (busy) throw Error('A save is already running.');
       if (destination !== null && (typeof destination !== 'string' || !destination || destination.startsWith('/') || destination.split('/').some(part => !part || part === '.' || part === '..' || part.startsWith('.') || /[\0\\]/.test(part)))) throw TypeError('Relative file path required.');
       const target = destination || path; if (!target) throw Error('Choose Save As for a new document.');
       if (needsCopy && target === path) throw Error('The saved file changed or could not be verified. Use Save As to keep your edits.');
       const previous = destination && destination !== path ? null : revision;
+      // Keep the draft's original format until Storage acknowledges the write.
+      const outputFormat = format.mixed && chosenEnding
+        ? {...format, mixed: false, lineEnding: chosenEnding}
+        : format;
       const snapshot = editor.snapshot(), text = snapshot.toString(); busy = true; closeIntent = null; lifecycle.changed(); render(); status.textContent = temporary ? 'Saving to temporary Files…' : 'Saving to your account…';
       try {
-        const result = await files.write(target, encodeText(text, format), previous, {signal}); check();
+        const result = await files.write(target, encodeText(text, outputFormat), previous, {signal}); check();
         if (!/^[0-9a-f]{64}$/.test(result.sha256 || '')) throw Error('Invalid save confirmation.');
+        format = outputFormat;
         path = target; revision = result.sha256; needsCopy = false; retryPath = null; editToken = crypto.randomUUID(); editor.setPath(path); editor.markSaved(snapshot);
         lifecycle.changed();
         // The editor stays writable while the local recovery journal drains.
@@ -165,7 +182,9 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
       }
     }
   };
-  async function execute(request, candidate) {
+  // Programmatic callers cannot supply the human's line ending choice.
+  function execute(request, candidate) { return dispatch(request, candidate); }
+  async function dispatch(request, candidate, chosenEnding) {
     check(); if (!loaded && request?.operation !== 'retry') throw Error('Document is not ready.');
     if (request?.instanceId !== instanceId || request.sessionId !== sessionId || request.documentId !== documentId || !Object.hasOwn(operations, request.operation)) throw Error('Explicit current Text instance, session and document required.');
     const args = structuredClone(request.args || {}), operation = request.operation;
@@ -175,9 +194,9 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
     if (dialog && operation !== 'inspect') throw Error('Finish the current Text dialog first.');
     if (paused && operation !== 'inspect') throw Error('Text is paused while the desktop closes this view.');
     if (path !== capturedPath || revision !== capturedRevision || editor.snapshot() !== capturedDocument) throw Error('Text document changed while authorization was pending.');
-    return operations[operation](args);
+    return operations[operation](args, chosenEnding);
   }
-  const run = (operation, args = {}) => execute({instanceId, sessionId, documentId, operation, args}, authority);
+  const run = (operation, args = {}, chosenEnding) => dispatch({instanceId, sessionId, documentId, operation, args}, authority, chosenEnding);
   function notify(error) { if (!disposed && error.name !== 'AbortError' && !loadError) status.textContent = error.message; }
   function notifySave(error, target = path) {
     if (disposed || error.name === 'AbortError' || loadError) return;
@@ -214,7 +233,14 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
       // Compare after adding the extension so both "notes" and "notes.txt"
       // are protected when the open file is notes.txt. Ordinary Save has no destination.
       if (destination !== undefined && destination === path) throw Error('Choose a different name or folder to save a copy.');
-      const result = await run('save', destination === undefined ? {} : {destination});
+      let chosenEnding;
+      if (format.mixed) {
+        const choice = await ask({kind:'endings', initial: destination || path});
+        if (choice === null) return false;
+        if (token !== editToken) throw Error('Document changed while choosing line endings. Review it and try again.');
+        chosenEnding = {lf:'\n', crlf:'\r\n', cr:'\r'}[choice];
+      }
+      const result = await run('save', destination === undefined ? {} : {destination}, chosenEnding);
       return requested ? result : editor.isClean();
     } catch (error) {
       notifySave(error, destination);
