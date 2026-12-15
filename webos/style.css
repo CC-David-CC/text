@@ -112,5 +112,6 @@
 .webos-text-dialog p { margin: 0; color: var(--text-muted); font-size: .925rem; }
 .webos-text-dialog input { width: 100%; box-sizing: border-box; }
 @media (pointer: coarse) {
+  .webos-text nav button { min-height: 44px; min-width: 44px; }
   .webos-text-dialog :is(input, button) { min-height: 44px; font-size: 16px; }
 }
