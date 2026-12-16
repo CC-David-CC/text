@@ -19,7 +19,7 @@ class Element extends EventTarget {
   setSelectionRange(start, end) { this.selection = [start, end]; }
 }
 
-async function fixture(policy, {resource = {path: 'first.txt', sha256: 'a'.repeat(64)}, read, write, waitReady = true, commands, recovery = null, temporary = false} = {}) {
+async function fixture(policy, {resource = {path: 'first.txt', sha256: 'a'.repeat(64)}, read, write, version, waitReady = true, commands, recovery = null, temporary = false} = {}) {
   const authority = {}, writes = [];
   let changed;
   let text = '', snapshot = {toString: () => ''}, saved = snapshot;
@@ -43,7 +43,7 @@ async function fixture(policy, {resource = {path: 'first.txt', sha256: 'a'.repea
   const view = module.namespace.mount({instanceId: 'text-1', sessionId: 'session-1', authority,
     resource, commands, recovery, temporary,
     authorize: policy,
-    files: {check() {}, async read(...args) {return read ? read(...args) : {data: new TextEncoder().encode('original'), sha256: 'a'.repeat(64)};},
+    files: {check() {}, version, async read(...args) {return read ? read(...args) : {data: new TextEncoder().encode('original'), sha256: 'a'.repeat(64)};},
       async write(...args) {writes.push(args); return write ? write(...args) : {sha256: 'b'.repeat(64)};}}});
   if (waitReady) await view.ready;
   const run = (operation, args = {}) => view.execute({instanceId: 'text-1', sessionId: 'session-1', documentId: view.inspect().documentId, operation, args}, authority);
@@ -485,4 +485,31 @@ test('revoking a pending chat copy dismisses the dialog and rejects late approva
   assert.equal(f.writes.length,0);
   assert.equal(f.editor.getText(),'draft original');
   assert.notEqual(inspect({}).editToken,editToken);
+});
+
+
+test('a recovered guest draft without the current identity can only be saved separately', async t => {
+  const stamp = '11111111-1111-4111-8111-111111111111.';
+  const revision = 'a'.repeat(64);
+  for (const acceptedRevision of [undefined, stamp+'1']) {
+    const draft = {text:'unfinished edits', path:'first.txt', revision, acceptedRevision,
+      format:{bom:false, mixed:false, lineEnding:'\n'}};
+    const recovery = {async load(){return draft;}, async write(){}, async clear(){}, close(){}};
+    const f = await fixture(() => true, {temporary:true, recovery, waitReady:false,
+      version:async () => ({sha256:revision, acceptedRevision:stamp+'2'})});
+    t.after(() => f.view.dispose());
+    await tick();
+    const form = f.view.element.children.at(-1).children[0];
+    form.children.find(button => button.textContent === 'Recover draft').click();
+    await f.view.ready;
+    assert.equal(f.view.inspect().needsCopy, true);
+    assert.equal(f.view.inspect().dirty, true);
+    assert.equal(f.editor.getText(),draft.text);
+    await assert.rejects(f.run('save'), /Save As/);
+    assert.equal(f.writes.length, 0);
+    await f.run('save', {destination:'revision.txt'});
+    assert.equal(f.writes[0][2], null);
+    assert.equal(f.writes[0][3].previousRevision, undefined);
+    assert.equal(new TextDecoder().decode(f.writes[0][1]), draft.text);
+  }
 });
