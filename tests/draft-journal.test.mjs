@@ -39,3 +39,11 @@ test('closed or invalidated views cannot enqueue new writes or read recovery bod
   // after server logout, without reading data or using another account.
   await journal.clear(); journal.close(); await assert.rejects(journal.write(record('late')),/closed/);
 });
+
+test('a recovered draft retains the exact accepted revision, including same-byte replacements',async()=>{
+  const s=store(), journal=createDraftJournal({store:s});
+  const acceptedRevision='11111111-1111-1111-1111-111111111111.5';
+  const draft={...record('working copy'),path:'first.txt',revision:'a'.repeat(64),acceptedRevision};
+  await journal.write(draft);
+  assert.equal([...s.rows.values()][0].acceptedRevision,acceptedRevision);
+});

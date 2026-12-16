@@ -19,7 +19,7 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
     const next = match ? base.slice(0, match.index) + ' - copy ' + (Number(match[1] || 1) + 1) : base + ' - copy';
     return next + value.slice(end);
   }
-  let disposed = false, loaded = false, busy = false, loading = false, loadError = '', paused = false, path = resource?.path ?? null, revision = null, dialog = null,
+  let disposed = false, loaded = false, busy = false, loading = false, loadError = '', paused = false, path = resource?.path ?? null, revision = null, acceptedRevision, dialog = null,
     format = {bom:false, lineEnding:'\n', mixed:false}, lifecycle, timer, checkpointSequence = 0, recoveryState = recovery ? 'ready' : 'unavailable', closeIntent = null, needsCopy = false, recoveryDeferred = false;
   const editor = createEditor({parent: surface, path: path || 'Untitled.txt', followColorScheme: true, onChange: () => {
     if (disposed) return; editToken = crypto.randomUUID(); closeIntent = null; lifecycle?.changed();
@@ -49,7 +49,7 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
     clearTimeout(timer); if (!loaded || !recovery || disposed) return Promise.resolve();
     const sequence = ++checkpointSequence, dirty = !editor.isClean();
     recoveryNotice('writing', 'Updating local recovery…');
-    const work = dirty ? recovery.write({text: editor.getText(), path, revision, format}) : recovery.clear();
+    const work = dirty ? recovery.write({text: editor.getText(), path, revision, format, ...(acceptedRevision ? {acceptedRevision} : {})}) : recovery.clear();
     return work.then(() => {
       if (sequence === checkpointSequence) recoveryNotice(dirty ? 'stored' : 'ready', dirty ? 'Local recovery draft updated on this browser. Not saved to your account.' : '');
     }, error => {
@@ -62,7 +62,8 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
     input.focus();
     input.setSelectionRange(start, dot > start ? dot : input.value.length);
   }
-  function ask({kind, initial = '', requested = false}) {
+  function ask({kind, initial = '', requested = false, commandSignal}) {
+    commandSignal?.throwIfAborted();
     check(); if (dialog) throw Error('Finish the current Text dialog first.');
     const node = document.createElement('dialog'), form = document.createElement('form'), heading = document.createElement('h2'); node.className = 'webos-text-dialog'; node.dataset.kind = kind;
     heading.textContent = kind === 'endings' ? 'Choose line endings' : kind === 'path' ? 'Save As' : kind === 'recovery' ? 'Recover unsaved Text?' : 'Unsaved changes';
@@ -120,7 +121,7 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
     else { const message = document.createElement('p'); message.textContent = kind === 'recovery' ? 'A local recovery draft for ' + (initial || 'an untitled document') + ' is available in this browser. It is not a confirmed account save.' : 'Save changes before closing this document?'; form.append(message); }
     node.append(form); element.append(node);
     return new Promise(resolve => {
-      const finish = value => { if (dialog !== cancel) return; dialog = null; pending.abort(); signal?.removeEventListener('abort', cancel); node.close(); node.remove(); resolve(value); };
+      const finish = value => { if (dialog !== cancel) return; dialog = null; pending.abort(); signal?.removeEventListener('abort', cancel); commandSignal?.removeEventListener('abort', cancel); node.close(); node.remove(); resolve(value); };
       const cancel = () => finish(null); dialog = cancel;
       // Focus Cancel first so a repeated Enter cannot silently change the file.
       const choices = kind === 'endings' ? [
@@ -129,10 +130,12 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
       ] : kind === 'path' ? [['save', 'Save'], ['cancel', 'Cancel']] : kind === 'recovery' ? [['recover', 'Recover draft'], ['discard', 'Discard draft'], ['cancel', 'Later']] : [['save', needsCopy ? 'Save As' : 'Save'], ['discard', 'Discard'], ['cancel', 'Cancel']];
       for (const [value, text] of choices) {
         const button = document.createElement('button'); button.type = 'button'; button.textContent = text;
-        button.addEventListener('click', () => { if (value === 'save' && input && !input.reportValidity()) return; finish(value === 'cancel' ? null : input ? input.value : value); }); form.append(button);
+        button.addEventListener('click', event => {
+          if (commandSignal && value !== 'cancel' && (!event.isTrusted || commandSignal.aborted)) return;
+          if (value === 'save' && input && !input.reportValidity()) return; finish(value === 'cancel' ? null : input ? input.value : value); }); form.append(button);
       }
-      form.addEventListener('submit', event => { event.preventDefault(); if (input?.reportValidity()) finish(input.value); });
-      node.addEventListener('cancel', event => {event.preventDefault(); cancel();}); signal?.addEventListener('abort', cancel, {once:true}); node.showModal(); if (input) selectName(input);
+      form.addEventListener('submit', event => { event.preventDefault(); if (!commandSignal && input?.reportValidity()) finish(input.value); });
+      node.addEventListener('cancel', event => {event.preventDefault(); cancel();}); signal?.addEventListener('abort', cancel, {once:true}); commandSignal?.addEventListener('abort', cancel, {once:true}); node.showModal(); if (input) selectName(input);
     });
   }
   function showSaveResult() {
@@ -147,7 +150,7 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
     replace({from, to, text}) { if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to < from || to > editor.getText().length || typeof text !== 'string') throw TypeError('Valid text range required.'); editor.replace(from, to, text); return {status:'edited'}; },
     undo() {editor.undo(); return {status:'undone'};},
     redo() {editor.redo(); return {status:'redone'};},
-    async save({destination = null} = {}, chosenEnding) {
+    async save({destination = null} = {}, chosenEnding, commandSignal) {
       if (busy) throw Error('A save is already running.');
       if (destination !== null && (typeof destination !== 'string' || !destination || destination.startsWith('/') || destination.split('/').some(part => !part || part === '.' || part === '..' || part.startsWith('.') || /[\0\\]/.test(part)))) throw TypeError('Relative file path required.');
       const target = destination || path; if (!target) throw Error('Choose Save As for a new document.');
@@ -159,10 +162,15 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
         : format;
       const snapshot = editor.snapshot(), text = snapshot.toString(); busy = true; closeIntent = null; lifecycle.changed(); render(); status.textContent = temporary ? 'Saving to temporary Files…' : 'Saving to your account…';
       try {
-        const result = await files.write(target, encodeText(text, outputFormat), previous, {signal}); check();
+        const writeSignal = commandSignal && signal ? AbortSignal.any([signal, commandSignal]) : commandSignal ?? signal;
+        writeSignal?.throwIfAborted();
+        const result = await files.write(target, encodeText(text, outputFormat), previous, {
+          signal:writeSignal, ...(previous && acceptedRevision ? {previousRevision:acceptedRevision} : {})
+        });
+        check();
         if (!/^[0-9a-f]{64}$/.test(result.sha256 || '')) throw Error('Invalid save confirmation.');
         format = outputFormat;
-        path = target; revision = result.sha256; needsCopy = false; retryPath = null; editToken = crypto.randomUUID(); editor.setPath(path); editor.markSaved(snapshot);
+        path = target; revision = result.sha256; acceptedRevision = result.acceptedRevision; needsCopy = false; retryPath = null; editToken = crypto.randomUUID(); editor.setPath(path); editor.markSaved(snapshot);
         lifecycle.changed();
         // The editor stays writable while the local recovery journal drains.
         // A keystroke during this wait must immediately replace the success message.
@@ -184,19 +192,21 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
   };
   // Programmatic callers cannot supply the human's line ending choice.
   function execute(request, candidate) { return dispatch(request, candidate); }
-  async function dispatch(request, candidate, chosenEnding) {
+  async function dispatch(request, candidate, chosenEnding, commandSignal) {
+    commandSignal?.throwIfAborted();
     check(); if (!loaded && request?.operation !== 'retry') throw Error('Document is not ready.');
     if (request?.instanceId !== instanceId || request.sessionId !== sessionId || request.documentId !== documentId || !Object.hasOwn(operations, request.operation)) throw Error('Explicit current Text instance, session and document required.');
     const args = structuredClone(request.args || {}), operation = request.operation;
-    const capturedPath = path, capturedRevision = revision, capturedDocument = editor.snapshot();
+    const capturedPath = path, capturedRevision = revision, capturedAccepted = acceptedRevision, capturedDocument = editor.snapshot();
     if (await authorize(candidate, {instanceId, sessionId, documentId, operation, path: capturedPath, destination: args.destination ?? null}) !== true) throw Error('Text operation denied.');
     check();
+    commandSignal?.throwIfAborted();
     if (dialog && operation !== 'inspect') throw Error('Finish the current Text dialog first.');
     if (paused && operation !== 'inspect') throw Error('Text is paused while the desktop closes this view.');
-    if (path !== capturedPath || revision !== capturedRevision || editor.snapshot() !== capturedDocument) throw Error('Text document changed while authorization was pending.');
-    return operations[operation](args, chosenEnding);
+    if (path !== capturedPath || revision !== capturedRevision || acceptedRevision !== capturedAccepted || editor.snapshot() !== capturedDocument) throw Error('Text document changed while authorization was pending.');
+    return operations[operation](args, chosenEnding, commandSignal);
   }
-  const run = (operation, args = {}, chosenEnding) => dispatch({instanceId, sessionId, documentId, operation, args}, authority, chosenEnding);
+  const run = (operation, args = {}, chosenEnding, commandSignal) => dispatch({instanceId, sessionId, documentId, operation, args}, authority, chosenEnding, commandSignal);
   function notify(error) { if (!disposed && error.name !== 'AbortError' && !loadError) status.textContent = error.message; }
   function notifySave(error, target = path) {
     if (disposed || error.name === 'AbortError' || loadError) return;
@@ -215,13 +225,13 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
       status.textContent = 'Not saved: ' + error.message;
     }
   }
-  async function saveDocument(asCopy = false, requested = false) {
+  async function saveDocument(asCopy = false, requested = false, commandSignal) {
     if (dialog || !loaded || loading || paused || busy) return false;
     const token = editToken;
     let destination;
     try {
       const initial = retryPath || (path && (asCopy || needsCopy) ? copyName(path) : path || 'Untitled.txt');
-      destination = asCopy || !path || needsCopy ? await ask({kind:'path', initial, requested}) : undefined;
+      destination = asCopy || !path || needsCopy ? await ask({kind:'path', initial, requested, commandSignal}) : undefined;
       if (destination === null) return false;
       if (destination && destination !== path) {
         const name = destination.split('/').at(-1);
@@ -235,12 +245,12 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
       if (destination !== undefined && destination === path) throw Error('Choose a different name or folder to save a copy.');
       let chosenEnding;
       if (format.mixed) {
-        const choice = await ask({kind:'endings', initial: destination || path});
+        const choice = await ask({kind:'endings', initial: destination || path, commandSignal});
         if (choice === null) return false;
         if (token !== editToken) throw Error('Document changed while choosing line endings. Review it and try again.');
         chosenEnding = {lf:'\n', crlf:'\r\n', cr:'\r'}[choice];
       }
-      const result = await run('save', destination === undefined ? {} : {destination}, chosenEnding);
+      const result = await run('save', destination === undefined ? {} : {destination}, chosenEnding, commandSignal);
       return requested ? result : editor.isClean();
     } catch (error) {
       notifySave(error, destination);
@@ -261,7 +271,8 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
     removeCommands.push(commands.register({
       id:'inspect-document', description:'Inspect the active Text file name, draft state and edit token. Does not return document contents.',
       parameters:{}
-    }, args => {
+    }, (args, context) => {
+      context?.signal?.throwIfAborted();
       available();
       if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length) throw TypeError('No arguments expected.');
       return {path, dirty:!editor.isClean(), needsCopy, editToken};
@@ -269,14 +280,48 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
     removeCommands.push(commands.register({
       id:'review-save-copy', description:'Ask the user to name and confirm a separate Text file. Saving switches the editor to that file.',
       parameters:{editToken:'Use the token from inspect-document for this window.'}
-    }, async args => {
+    }, async (args, context) => {
+      context?.signal?.throwIfAborted();
       available();
       if (!args || typeof args.editToken !== 'string' || Object.keys(args).length !== 1) throw TypeError('Supply only the current Text edit token.');
       if (args.editToken !== editToken) throw Error('The document changed. Inspect it again.');
       editToken = crypto.randomUUID();
-      const result = await saveDocument(true, true);
+      const result = await saveDocument(true, true, context?.signal);
+      if (!result) context?.signal?.throwIfAborted();
       return result ? {committed:true,path:result.path,dirty:result.dirty} : {committed:false};
     }));
+  }
+  // Only the account adapter can present a second approved version. This is
+  // deliberately absent from both the public command list and document data.
+  async function reviewVersion(file, candidate) {
+    check();
+    if (!authority || candidate !== authority || temporary || !path || file.path !== path ||
+        !/^[a-f0-9]{64}$/.test(file.sha256) || busy || loading || dialog || paused || recoveryDeferred) {
+      throw Error('Finish the current Text operation first.');
+    }
+    if (!loaded) {
+      if (!loadError || !editor.isClean()) throw Error('Text is not ready to retry.');
+      // Reuse this empty editor. The original launch revision is obsolete,
+      // but the new read must still match both freshly approved identifiers.
+      resource = {path, sha256:file.sha256, acceptedRevision:file.acceptedRevision};
+      await initialize();
+      check();
+      if (!loaded || loadError || file.path !== path || revision !== file.sha256 ||
+          (file.acceptedRevision && acceptedRevision !== file.acceptedRevision)) {
+        throw Error('Review the document in Text.');
+      }
+      return 'opened';
+    }
+    if (needsCopy || revision !== file.sha256 ||
+        (file.acceptedRevision != null && file.acceptedRevision !== acceptedRevision)) {
+      needsCopy = true;
+      editToken = crypto.randomUUID();
+      status.textContent = 'The saved file changed. This window still shows the earlier version. ' +
+        'Use Save As to keep a copy, or close and reopen the file to see the latest version.';
+      render();
+      return 'stale';
+    }
+    return 'activated';
   }
   async function initialize() {
     check(); if (loaded) throw Error('The document is already open.'); if (loading) throw Error('The document is still loading.');
@@ -289,8 +334,14 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
         if (!choice) { recoveryDeferred = true; status.textContent = 'Local draft retained. Choose Recover draft to review it.'; render(); return; }
         recoveryDeferred = false;
         if (choice === 'recover') {
-          path = draft.path; revision = draft.revision; format = draft.format;
-          if (path) { try { needsCopy = (await files.version(path)).sha256 !== revision; } catch { needsCopy = true; } check(); }
+          path = draft.path; revision = draft.revision; acceptedRevision = draft.acceptedRevision; format = draft.format;
+          if (path) {
+            try {
+              const current = await files.version(path);
+              needsCopy = current.sha256 !== revision || current.acceptedRevision !== acceptedRevision;
+            } catch { needsCopy = true; }
+            check();
+          }
           editor.replaceDocument(draft.text, path || 'Untitled.txt'); editor.markSaved(null);
           loaded = true; editor.setReadOnly(false); lifecycle.changed();
           status.textContent = needsCopy ? 'Recovered local draft. The server file changed or is unavailable; use Save As to keep this copy.' : 'Recovered local draft. Changes are not saved to your account.';
@@ -300,8 +351,9 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
       }
       if (path) {
         const result = await files.read(path); check();
-        if (!resource.restore && resource.sha256 && result.sha256 !== resource.sha256) throw Error('File changed before opening. Close this view, refresh Files and open the current file.');
-        const bytes = result.data instanceof Blob ? new Uint8Array(await result.data.arrayBuffer()) : result.data; check(); format = decodeText(bytes); editor.replaceDocument(format.text, path); revision = result.sha256;
+        if (!resource.restore && ((resource.sha256 && result.sha256 !== resource.sha256) ||
+            (resource.acceptedRevision != null && result.acceptedRevision !== resource.acceptedRevision))) throw Error('File changed before opening. Close this view, refresh Files and open the current file.');
+        const bytes = result.data instanceof Blob ? new Uint8Array(await result.data.arrayBuffer()) : result.data; check(); format = decodeText(bytes); editor.replaceDocument(format.text, path); revision = result.sha256; acceptedRevision = result.acceptedRevision;
       }
       check(); loaded = true; editor.setReadOnly(false);
       status.textContent = temporary
@@ -327,16 +379,16 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
     try { if (loaded) await recovery?.clear(); recovery?.close(); return true; }
     catch (error) { paused = wasPaused; editor.setReadOnly(paused || !loaded); notify(error); throw error; }
   }});
-  const bindingSnapshot = () => Object.freeze({documentId, path, revision, loaded});
+  const bindingSnapshot = () => Object.freeze({documentId, path, revision, loaded, ...(acceptedRevision ? {acceptedRevision} : {})});
   const fileBinding = Object.freeze({snapshot: bindingSnapshot, subscribe(listener) {
     if (typeof listener !== 'function') throw TypeError('File binding listener required.');
     let previous = bindingSnapshot();
     return lifecycle.subscribe(() => { const next = bindingSnapshot();
-      if (next.path === previous.path && next.revision === previous.revision && next.loaded === previous.loaded) return;
+      if (next.path === previous.path && next.revision === previous.revision && next.acceptedRevision === previous.acceptedRevision && next.loaded === previous.loaded) return;
       previous = next; listener(next);
     });
   }});
-  return Object.freeze({element, ready, inspect, execute, fileBinding, retry: () => run('retry'), focus() {check(); if (!loaded || dialog) return false; editor.focus(); return true;}, lifecycle: publicLifecycle, dispose, async requestClose() {
+  return Object.freeze({element, ready, inspect, execute, fileBinding, reviewVersion, retry: () => run('retry'), focus() {check(); if (!loaded || dialog) return false; editor.focus(); return true;}, lifecycle: publicLifecycle, dispose, async requestClose() {
     check(); closeIntent = null;
     if (busy) {status.textContent = 'Wait for the current save before closing.'; return false;}
     if (!loaded || editor.isClean()) return true;

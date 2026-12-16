@@ -440,3 +440,49 @@ test('a cancelled mixed-ending close stays open without writing', async t => {
   assert.equal(f.view.inspect().dirty,true);
   assert.equal(f.writes.length,0);
 });
+
+test('an unchanged hash cannot replace the accepted revision on final open', async t => {
+  const stamp='11111111-1111-1111-1111-111111111111.';
+  const resource={path:'first.txt',sha256:'a'.repeat(64),acceptedRevision:stamp+'1'};
+  for(const acceptedRevision of [undefined,stamp+'2']){
+    const f=await fixture(()=>true,{resource,waitReady:false,read:()=>({
+      data:new TextEncoder().encode('hidden'),sha256:resource.sha256,acceptedRevision})});
+    t.after(()=>f.view.dispose());
+    await assert.rejects(f.view.ready,/changed before opening/);
+    assert.equal(f.editor.getText(),'');
+    assert.equal(f.view.inspect().loaded,false);
+  }
+});
+
+test('ordinary save uses the accepted revision, copy remains create-only',async t=>{
+  const stamp='11111111-1111-1111-1111-111111111111.';
+  const f=await fixture(()=>true,{read:()=>({data:new Uint8Array(),sha256:'a'.repeat(64),acceptedRevision:stamp+'1'}),
+    write:()=>({sha256:'b'.repeat(64),acceptedRevision:stamp+'2'})});
+  t.after(()=>f.view.dispose());
+  f.editor.replace(0,0,'edit');
+  await f.run('save');
+  assert.equal(f.writes[0][3].previousRevision,stamp+'1');
+  assert.equal(f.view.fileBinding.snapshot().acceptedRevision,stamp+'2');
+  await f.run('save',{destination:'different.txt'});
+  assert.equal(f.writes[1][2],null);
+  assert.equal(f.writes[1][3].previousRevision,undefined);
+});
+
+test('revoking a pending chat copy dismisses the dialog and rejects late approval',async t=>{
+  const commands=commandScope(),controller=new AbortController();
+  const f=await fixture(()=>true,{commands});
+  t.after(()=>f.view.dispose());
+  f.editor.replace(0,0,'draft ');
+  const inspect=commands.operations.get('inspect-document'),{editToken}=inspect({});
+  const pending=commands.operations.get('review-save-copy')({editToken},{signal:controller.signal});
+  const dialog=f.view.element.children.at(-1), save=dialog.children[0].children.at(-2);
+  save.click();
+  assert.equal(dialog.open,true);
+  controller.abort();
+  assert.equal(dialog.open,false);
+  save.click();
+  await assert.rejects(pending,{name:'AbortError'});
+  assert.equal(f.writes.length,0);
+  assert.equal(f.editor.getText(),'draft original');
+  assert.notEqual(inspect({}).editToken,editToken);
+});
