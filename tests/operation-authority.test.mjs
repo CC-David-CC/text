@@ -125,8 +125,9 @@ test('missing file retains its identity and retries in the same document when it
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function commandScope() {
-  const operations = new Map();
-  return {operations, register({id}, callback) {
+  const operations = new Map(), schemas = new Map();
+  return {operations, schemas, register({id, parameters}, callback) {
+    schemas.set(id, structuredClone(parameters));
     operations.set(id, callback);
     return () => operations.delete(id);
   }};
@@ -203,6 +204,32 @@ test('a file copy retires the old command document even when returning to the sa
   assert(!fresh.aborted);
   f.view.dispose();
   assert(fresh.aborted && unbound);
+});
+
+test('Text advertises strict object parameters without exposing the edit token', async t => {
+  const commands = commandScope();
+  const f = await fixture(() => true, {commands});
+  t.after(() => f.view.dispose());
+  assert.deepEqual(commands.schemas.get('inspect-document'), {
+    type:'object', properties:{}, additionalProperties:false
+  });
+  assert.deepEqual(commands.schemas.get('review-save-copy'), {
+    type:'object', properties:{editToken:{type:'string', description:'Use the token from inspect-document for this window.'}},
+    required:['editToken'], additionalProperties:false
+  });
+  const inspect = commands.operations.get('inspect-document');
+  const review = commands.operations.get('review-save-copy');
+  const {editToken} = inspect({});
+  assert(!JSON.stringify([...commands.schemas]).includes(editToken));
+  for (const args of [null, [], 'token', {editToken:1}, {editToken}]) {
+    assert.throws(() => inspect(args), /No arguments/);
+  }
+  for (const args of [null, {}, [], {editToken:1}, Object.assign([], {editToken}),
+      Object.assign(Object.create({editToken}), {destination:'elsewhere.txt'})]) {
+    await assert.rejects(review(args), /Supply only/);
+  }
+  assert.equal(inspect({}).editToken, editToken);
+  assert.equal(f.writes.length, 0);
 });
 
 test('Text command requests require a current edit token and human confirmation', async t => {

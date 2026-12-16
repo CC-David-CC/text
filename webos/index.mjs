@@ -288,7 +288,7 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
     };
     removeCommands.push(commands.register({
       id:'inspect-document', description:'Inspect the active Text file name, draft state and edit token. Does not return document contents.',
-      parameters:{}
+      parameters:{type:'object', properties:{}, additionalProperties:false}
     }, (args, context) => {
       context?.signal?.throwIfAborted();
       available();
@@ -297,11 +297,16 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
     }));
     removeCommands.push(commands.register({
       id:'review-save-copy', description:'Ask the user to name and confirm a separate Text file. Saving switches the editor to that file.',
-      parameters:{editToken:'Use the token from inspect-document for this window.'}
+      parameters:{type:'object', properties:{
+        editToken:{type:'string', description:'Use the token from inspect-document for this window.'}
+      }, required:['editToken'], additionalProperties:false}
     }, async (args, context) => {
       context?.signal?.throwIfAborted();
       available();
-      if (!args || typeof args.editToken !== 'string' || Object.keys(args).length !== 1) throw TypeError('Supply only the current Text edit token.');
+      if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length !== 1 ||
+          !Object.hasOwn(args, 'editToken') || typeof args.editToken !== 'string') {
+        throw TypeError('Supply only the current Text edit token.');
+      }
       if (args.editToken !== editToken) throw Error('The document changed. Inspect it again.');
       editToken = crypto.randomUUID();
       const result = await saveDocument(true, true, context?.signal);
