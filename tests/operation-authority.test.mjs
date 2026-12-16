@@ -182,6 +182,29 @@ test('After a conflicting save, a separate copy is proposed and uses create-only
   assert.equal(f.view.inspect().needsCopy, false);
 });
 
+test('a file copy retires the old command document even when returning to the same name', async t => {
+  const commands = commandScope();
+  let read,unbound = false;
+  commands.bindDocument = callback => { read = callback; return () => { unbound = true; }; };
+  const f = await fixture(() => true, {commands});
+  t.after(() => f.view.dispose());
+  const initial = read();
+  assert(initial && !initial.aborted);
+  f.editor.replace(0,0,'note ');
+  assert.equal(read(),initial);
+  await f.run('save',{destination:'second.txt'});
+  assert(initial.aborted);
+  const other = read();
+  assert(!other.aborted);
+  await f.run('save',{destination:'first.txt'});
+  assert(other.aborted);
+  const fresh = read();
+  assert.notEqual(fresh,initial);
+  assert(!fresh.aborted);
+  f.view.dispose();
+  assert(fresh.aborted && unbound);
+});
+
 test('Text command requests require a current edit token and human confirmation', async t => {
   const commands = commandScope();
   const f = await fixture(() => true, {commands});

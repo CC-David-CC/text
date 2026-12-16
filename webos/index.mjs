@@ -10,6 +10,14 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
   const toolbar = document.createElement('nav'), title = document.createElement('span'), status = document.createElement('div'), recoveryStatus = document.createElement('div'), surface = document.createElement('div');
   toolbar.setAttribute('aria-label', 'Text commands'); status.className = 'webos-text-status'; status.setAttribute('role', 'status'); recoveryStatus.className = 'webos-text-recovery'; surface.className = 'webos-text-editor';
   const events = new AbortController();
+  // A successful Save As changes the target without replacing the window.
+  // Keep this identity out of the app's public command arguments and results.
+  let commandDocument = null;
+  function invalidateDocument() {
+    const prior = commandDocument;
+    commandDocument = null;
+    prior?.abort();
+  }
   let editToken = crypto.randomUUID(), retryPath = null, saveConfirmed = false;
   function copyName(value) {
     const dot = value.lastIndexOf('.');
@@ -171,6 +179,7 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
         if (!/^[0-9a-f]{64}$/.test(result.sha256 || '')) throw Error('Invalid save confirmation.');
         format = outputFormat;
         path = target; revision = result.sha256; acceptedRevision = result.acceptedRevision; needsCopy = false; retryPath = null; editToken = crypto.randomUUID(); editor.setPath(path); editor.markSaved(snapshot);
+        invalidateDocument();
         lifecycle.changed();
         // The editor stays writable while the local recovery journal drains.
         // A keystroke during this wait must immediately replace the success message.
@@ -215,7 +224,7 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
     } else if (error.status === 401) {
       status.textContent = 'Not saved. Your session ended. Copy any unsaved edits, then reload WebOS and sign in again.';
     } else if (error.status === 409) {
-      if (target === path) needsCopy = true;
+      if (target === path) { needsCopy = true; invalidateDocument(); }
       retryPath = copyName(target);
       render();
       status.textContent = target === path
@@ -264,6 +273,15 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
   element.addEventListener('keydown', event => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); if (!dialog) saveDocument(event.shiftKey).catch(notify); } }, {signal: events.signal});
   const removeCommands = [];
   if (commands && !temporary && !signal?.aborted) {
+    if (commands.bindDocument) {
+      const unbind = commands.bindDocument(() => {
+        check();
+        if (!loaded || loading || paused || loadError) return null;
+        commandDocument ??= new AbortController();
+        return commandDocument.signal;
+      });
+      removeCommands.push(() => { unbind(); invalidateDocument(); });
+    }
     const available = () => {
       check();
       if (!loaded || loading || paused || busy || dialog) throw Error('Wait for Text to finish the current operation.');
@@ -316,6 +334,7 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
         (file.acceptedRevision != null && file.acceptedRevision !== acceptedRevision)) {
       needsCopy = true;
       editToken = crypto.randomUUID();
+      invalidateDocument();
       status.textContent = 'The saved file changed. This window still shows the earlier version. ' +
         'Use Save As to keep a copy, or close and reopen the file to see the latest version.';
       render();
@@ -325,7 +344,7 @@ export function mount({instanceId, sessionId, resource = null, files, authority,
   }
   async function initialize() {
     check(); if (loaded) throw Error('The document is already open.'); if (loading) throw Error('The document is still loading.');
-    loading = true; loadError = ''; render();
+    loading = true; invalidateDocument(); loadError = ''; render();
     try {
       let draft;
       if (recovery) { try { draft = await recovery.load(); check(); } catch (error) { check(); recoveryNotice('failed', 'Local recovery unavailable: ' + error.message); } }
